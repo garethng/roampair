@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/garethng/roampair/actions/workflows/test.yml"><img alt="Test" src="https://github.com/garethng/roampair/actions/workflows/test.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-20c997.svg"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20iOS-111827.svg">
   <img alt="Status" src="https://img.shields.io/badge/status-experimental-f59e0b.svg">
