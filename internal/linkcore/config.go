@@ -13,17 +13,16 @@ import (
 	"time"
 )
 
-const SchemaVersion = 4
+const SchemaVersion = 5
 
 var remoteIdentifierPattern = regexp.MustCompile(`^[A-Za-z0-9-]{8,128}$`)
-var tailscaleIPv4 = netip.MustParsePrefix("100.64.0.0/10")
-var tailscaleIPv6 = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+var deviceBridgeIPv6 = netip.MustParsePrefix("fd42:6462:7269::/64")
 
 type Config struct {
 	SchemaVersion         int    `json:"schema_version"`
 	DeviceLabel           string `json:"device_label"`
 	RemoteIdentifier      string `json:"remote_identifier"`
-	TargetTailnetIP       string `json:"target_tailnet_ip"`
+	TargetBridgeIP        string `json:"target_bridge_ip"`
 	RemotePairingPort     int    `json:"remote_pairing_port"`
 	PairRecordPath        string `json:"pair_record_path"`
 	LocalForwardPort      int    `json:"local_forward_port"`
@@ -35,9 +34,9 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		SchemaVersion:         SchemaVersion,
-		RemotePairingPort:     49152,
+		RemotePairingPort:     51888,
 		LocalForwardPort:      61015,
-		ConnectTimeoutSeconds: 12,
+		ConnectTimeoutSeconds: 30,
 		RetryIntervalSeconds:  5,
 		InstallTimeoutSeconds: 300,
 	}
@@ -79,9 +78,13 @@ func (c Config) Validate() error {
 	if !remoteIdentifierPattern.MatchString(c.RemoteIdentifier) {
 		return coded("profile_invalid", "remote_identifier has an invalid format", nil)
 	}
-	address, err := netip.ParseAddr(c.TargetTailnetIP)
-	if err != nil || (!tailscaleIPv4.Contains(address) && !tailscaleIPv6.Contains(address)) {
-		return coded("profile_invalid", "target_tailnet_ip must be a Tailscale IP address", err)
+	address, err := netip.ParseAddr(c.TargetBridgeIP)
+	if err != nil || !deviceBridgeIPv6.Contains(address) {
+		return coded(
+			"profile_invalid",
+			"target_bridge_ip must be in fd42:6462:7269::/64",
+			err,
+		)
 	}
 	if err := validatePort("remote_pairing_port", c.RemotePairingPort); err != nil {
 		return err
@@ -133,7 +136,7 @@ func LoadConfig(path string) (Config, error) {
 	decoder.DisallowUnknownFields()
 	var config Config
 	if err := decoder.Decode(&config); err != nil {
-		return Config{}, coded("profile_invalid", "could not decode schema-4 profile", err)
+		return Config{}, coded("profile_invalid", "could not decode schema-5 profile", err)
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return Config{}, coded("profile_invalid", "profile must contain exactly one JSON object", err)

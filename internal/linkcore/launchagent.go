@@ -11,7 +11,7 @@ import (
 	"strconv"
 )
 
-const launchAgentLabel = "one.zjz.deploy-link"
+const launchAgentLabel = "dev.roampair.agent"
 
 func LaunchAgentPath() string {
 	return filepath.Join(os.Getenv("HOME"), "Library", "LaunchAgents", launchAgentLabel+".plist")
@@ -67,8 +67,8 @@ func InstallLaunchAgent(binaryPath string, profilePath string) error {
 </dict>
 </plist>
 `, launchAgentLabel, xmlEscape(binaryPath), xmlEscape(profilePath),
-		xmlEscape(filepath.Join(logsDirectory, "deploy-link.log")),
-		xmlEscape(filepath.Join(logsDirectory, "deploy-link.error.log")))
+		xmlEscape(filepath.Join(logsDirectory, "roampair.log")),
+		xmlEscape(filepath.Join(logsDirectory, "roampair.error.log")))
 	path := LaunchAgentPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return coded("launch_agent_failed", "could not create LaunchAgents directory", err)

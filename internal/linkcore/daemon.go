@@ -28,15 +28,18 @@ type Daemon struct {
 	openSession func(context.Context, Config) (sessionHandle, error)
 	validateApp func(context.Context, string) (AppBundle, error)
 
-	mu            sync.RWMutex
-	operationMu   sync.Mutex
-	state         string
-	generation    uint64
-	sessionLosses uint64
-	installCount  uint64
-	lastErrorCode string
-	session       sessionHandle
-	cancel        context.CancelFunc
+	mu             sync.RWMutex
+	operationMu    sync.Mutex
+	state          string
+	generation     uint64
+	sessionLosses  uint64
+	installCount   uint64
+	lastErrorCode  string
+	installStatus  *InstallStatus
+	session        sessionHandle
+	cancel         context.CancelFunc
+	publishInstall func(InstallStatus)
+	publishStatus  func(BridgeStatus)
 }
 
 type sessionHandle interface {
@@ -58,7 +61,9 @@ func NewDaemon(config Config, profilePath string) (*Daemon, error) {
 		openSession: func(ctx context.Context, config Config) (sessionHandle, error) {
 			return OpenSession(ctx, config)
 		},
-		validateApp: ValidateApp,
+		validateApp:    ValidateApp,
+		publishInstall: newInstallStatusPublisher(config.TargetBridgeIP),
+		publishStatus:  newBridgeStatusPublisher(config.TargetBridgeIP),
 	}, nil
 }
 
@@ -71,7 +76,23 @@ func (d *Daemon) Snapshot() Snapshot {
 		SessionLosses: d.sessionLosses,
 		InstallCount:  d.installCount,
 		LastErrorCode: d.lastErrorCode,
+		Install:       cloneInstallStatus(d.installStatus),
 	}
+}
+
+func cloneInstallStatus(status *InstallStatus) *InstallStatus {
+	if status == nil {
+		return nil
+	}
+	copy := *status
+	return &copy
+}
+
+func (d *Daemon) updateInstallStatus(status InstallStatus) {
+	d.mu.Lock()
+	d.installStatus = &status
+	d.mu.Unlock()
+	d.publishInstall(status)
 }
 
 func (d *Daemon) setState(state string, lastErrorCode string) {
@@ -79,6 +100,27 @@ func (d *Daemon) setState(state string, lastErrorCode string) {
 	d.state = state
 	d.lastErrorCode = lastErrorCode
 	d.mu.Unlock()
+	d.publishBridgeStatus()
+}
+
+func (d *Daemon) publishBridgeStatus() {
+	if d.publishStatus != nil {
+		d.publishStatus(bridgeStatusFromSnapshot(d.Snapshot()))
+	}
+}
+
+func (d *Daemon) statusLoop(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	d.publishBridgeStatus()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.publishBridgeStatus()
+		}
+	}
 }
 
 func (d *Daemon) currentSession() sessionHandle {
@@ -101,7 +143,12 @@ func (d *Daemon) establish(ctx context.Context) {
 		code := errorCode(err)
 		d.setState(StateWaiting, code)
 		if code != "remote_pairing_cold" {
-			slog.Warn("Deploy Link acquisition failed", "errorCode", code)
+			slog.Warn(
+				"RoamPair acquisition failed",
+				"errorCode", code,
+				"error", err,
+				"cause", errors.Unwrap(err),
+			)
 		}
 		return
 	}
@@ -112,7 +159,8 @@ func (d *Daemon) establish(ctx context.Context) {
 	d.lastErrorCode = ""
 	generation := d.generation
 	d.mu.Unlock()
-	slog.Info("Deploy Link session active", "generation", generation)
+	d.publishBridgeStatus()
+	slog.Info("RoamPair session active", "generation", generation)
 }
 
 func (d *Daemon) loseSession(generation uint64, err error) {
@@ -127,10 +175,11 @@ func (d *Daemon) loseSession(generation uint64, err error) {
 	d.lastErrorCode = "session_lost"
 	d.sessionLosses++
 	d.mu.Unlock()
+	d.publishBridgeStatus()
 	if session != nil {
 		_ = session.Close()
 	}
-	slog.Warn("Deploy Link outer tunnel stopped", "generation", generation, "error", err)
+	slog.Warn("RoamPair outer tunnel stopped", "generation", generation, "error", err)
 }
 
 func waitContext(ctx context.Context, duration time.Duration) bool {
@@ -180,19 +229,32 @@ func (d *Daemon) install(ctx context.Context, appPath string, progress func(int,
 	if err != nil {
 		return err
 	}
+	baseStatus := InstallStatus{
+		DisplayName:      app.DisplayName,
+		PackageName:      app.PackageName,
+		BundleIdentifier: app.BundleIdentifier,
+		ShortVersion:     app.ShortVersion,
+		BuildVersion:     app.BuildVersion,
+	}
+	d.updateInstallStatus(baseStatus.withProgress("preparing", 0, "Preparing upload"))
 	d.operationMu.Lock()
 	defer d.operationMu.Unlock()
 	session := d.currentSession()
 	if session == nil {
+		d.updateInstallStatus(baseStatus.withProgress("failed", 0, "RemotePairing session is not active"))
 		return coded("session_not_active", "daemon is waiting for a usable RemotePairing listener", nil)
 	}
 	d.setState(StateInstalling, "")
 	installCtx, cancel := context.WithTimeout(ctx, d.config.InstallTimeout())
-	err = session.Install(installCtx, app, progress)
+	err = session.Install(installCtx, app, func(percent int, status string) {
+		d.updateInstallStatus(baseStatus.withProgress(installStage(status), percent, status))
+		progress(percent, status)
+	})
 	cancel()
 	if err != nil {
+		d.updateInstallStatus(baseStatus.withProgress("failed", d.Snapshot().Install.Percent, publicError(err)))
 		d.setState(StateRecovering, "service_unresponsive")
-		slog.Warn("Deploy Link install service failed; retaining outer tunnel", "generation", d.Snapshot().Generation, "errorCode", errorCode(err))
+		slog.Warn("RoamPair install service failed; retaining outer tunnel", "generation", d.Snapshot().Generation, "errorCode", errorCode(err))
 		return err
 	}
 	d.mu.Lock()
@@ -200,6 +262,8 @@ func (d *Daemon) install(ctx context.Context, appPath string, progress func(int,
 	d.state = StateActive
 	d.lastErrorCode = ""
 	d.mu.Unlock()
+	d.publishBridgeStatus()
+	d.updateInstallStatus(baseStatus.withProgress("completed", 100, "Installed"))
 	return nil
 }
 
@@ -261,11 +325,12 @@ func (d *Daemon) Serve(parent context.Context) error {
 		_ = os.Remove(d.socketPath)
 	}()
 	go d.connectionLoop(ctx)
+	go d.statusLoop(ctx)
 	go func() {
 		<-ctx.Done()
 		_ = listener.Close()
 	}()
-	slog.Info("Deploy Link daemon listening")
+	slog.Info("RoamPair daemon listening")
 	for {
 		connection, err := listener.Accept()
 		if err != nil {

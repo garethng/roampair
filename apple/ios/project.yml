@@ -1,0 +1,78 @@
+name: RoamPair
+options:
+  bundleIdPrefix: com.example.roampair
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "7"
+    CODE_SIGN_STYLE: Automatic
+    ROAMPAIR_APP_PROFILE: ""
+    ROAMPAIR_TUNNEL_PROFILE: ""
+    ROAMPAIR_BUNDLE_ID: com.example.roampair
+packages:
+  RoamPairCore:
+    path: ..
+targets:
+  RoamPair:
+    type: application
+    platform: iOS
+    sources: [App]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: RoamPair
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        RoamPairDefaultDeviceID: $(ROAMPAIR_DEFAULT_DEVICE_ID)
+        RoamPairDefaultRelayURL: $(ROAMPAIR_DEFAULT_RELAY_URL)
+        RoamPairDefaultToken: $(ROAMPAIR_DEFAULT_TOKEN)
+        NSBonjourServices:
+          - _remotepairing._tcp
+        NSLocalNetworkUsageDescription: Discover the paired iPhone RemotePairing listener while warming the bridge.
+        NSCameraUsageDescription: Scan the connection code shown by the RoamPair Mac CLI.
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    dependencies:
+      - target: RoamPairTunnel
+      - package: RoamPairCore
+        product: RoamPairCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ROAMPAIR_BUNDLE_ID)
+        ROAMPAIR_DEFAULT_DEVICE_ID: primary-iphone
+        ROAMPAIR_DEFAULT_RELAY_URL: ""
+        ROAMPAIR_DEFAULT_TOKEN: ""
+        CODE_SIGN_ENTITLEMENTS: App/RoamPair.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: $(ROAMPAIR_APP_PROFILE)
+  RoamPairTunnel:
+    type: app-extension
+    platform: iOS
+    sources: [Tunnel]
+    dependencies:
+      - package: RoamPairCore
+        product: RoamPairCore
+    info:
+      path: Tunnel/Info.plist
+      properties:
+        CFBundleDisplayName: RoamPair Tunnel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ROAMPAIR_BUNDLE_ID).tunnel
+        CODE_SIGN_ENTITLEMENTS: Tunnel/RoamPairTunnel.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: $(ROAMPAIR_TUNNEL_PROFILE)

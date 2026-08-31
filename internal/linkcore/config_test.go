@@ -10,7 +10,7 @@ import (
 
 func testConfig(t *testing.T) (Config, string) {
 	t.Helper()
-	directory, err := os.MkdirTemp("/tmp", "deploy-link-test-")
+	directory, err := os.MkdirTemp("/tmp", "roampair-test-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +25,7 @@ func testConfig(t *testing.T) (Config, string) {
 	config := DefaultConfig()
 	config.DeviceLabel = "development iphone"
 	config.RemoteIdentifier = "00008140-001A2D3602A0801C"
-	config.TargetTailnetIP = "100.91.2.3"
+	config.TargetBridgeIP = "fd42:6462:7269::2"
 	config.PairRecordPath = pairRecord
 	return config, filepath.Join(directory, "iphone.json")
 }
@@ -51,9 +51,17 @@ func TestConfigRoundTripIsOwnerOnly(t *testing.T) {
 	}
 }
 
-func TestConfigRejectsNonTailnetAddress(t *testing.T) {
+func TestConfigRejectsNonBridgeAddress(t *testing.T) {
 	config, _ := testConfig(t)
-	config.TargetTailnetIP = "203.0.113.10"
+	config.TargetBridgeIP = "fd7a:115c:a1e0::2"
+	if err := config.Validate(); errorCode(err) != "profile_invalid" {
+		t.Fatalf("error = %v, want profile_invalid", err)
+	}
+}
+
+func TestConfigRejectsLoopbackStreamProxy(t *testing.T) {
+	config, _ := testConfig(t)
+	config.TargetBridgeIP = "::1"
 	if err := config.Validate(); errorCode(err) != "profile_invalid" {
 		t.Fatalf("error = %v, want profile_invalid", err)
 	}
@@ -100,14 +108,14 @@ func TestSocketPathIsProfileScoped(t *testing.T) {
 	}
 }
 
-func TestIsTailnetAddress(t *testing.T) {
-	for _, address := range []string{"100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::1234"} {
-		if !IsTailnetAddress(address) {
+func TestIsBridgeAddress(t *testing.T) {
+	for _, address := range []string{"fd42:6462:7269::1", "fd42:6462:7269::2"} {
+		if !IsBridgeAddress(address) {
 			t.Fatalf("%s should be accepted", address)
 		}
 	}
-	for _, address := range []string{"100.128.0.1", "192.168.1.1", "invalid"} {
-		if IsTailnetAddress(address) {
+	for _, address := range []string{"fd7a:115c:a1e0::1", "192.168.1.1", "invalid"} {
+		if IsBridgeAddress(address) {
 			t.Fatalf("%s should be rejected", address)
 		}
 	}
@@ -131,13 +139,5 @@ func TestValidateBuildMetadata(t *testing.T) {
 	invalid.PatchSHA256 = strings.Repeat("g", 64)
 	if err := validateBuildMetadata(invalid); errorCode(err) != "build_metadata_invalid" {
 		t.Fatalf("error = %v, want build_metadata_invalid", err)
-	}
-}
-
-func TestTailnetPingAcceptsDERPReachability(t *testing.T) {
-	arguments := tailnetPingArguments("100.91.2.3")
-	joined := strings.Join(arguments, " ")
-	if !strings.Contains(joined, "--until-direct=false") {
-		t.Fatalf("ping arguments must treat DERP as reachable: %q", joined)
 	}
 }

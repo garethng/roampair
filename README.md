@@ -1,113 +1,250 @@
-# Deploy Link
+<p align="center">
+  <img src="assets/roampair-logo.png" width="180" alt="RoamPair logo">
+</p>
 
-[English](#english) · [中文](#中文)
+<h1 align="center">RoamPair</h1>
 
-## English
+<p align="center">
+  Install Xcode-signed apps on a paired iPhone after it roams beyond the Mac's local network.
+</p>
 
-Deploy Xcode-built apps beyond the local network. Deploy Link keeps one
-authenticated Apple RemotePairing tunnel open over Tailscale, so a signed iOS
-app built on a Mac can be installed on a paired iPhone after the phone roams
-from Wi-Fi to 5G.
+<p align="center">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-20c997.svg"></a>
+  <img alt="Platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20iOS-111827.svg">
+  <img alt="Status" src="https://img.shields.io/badge/status-experimental-f59e0b.svg">
+</p>
+
+RoamPair creates a self-hosted IPv6 packet path between a Mac and an iPhone,
+then keeps an authenticated Apple RemotePairing/RSD session alive across a
+Wi-Fi-to-cellular network change. Xcode remains responsible for building and
+signing the app. The `roampair` CLI transfers the resulting `.app`, reports
+upload and installation progress, and verifies the installed bundle through
+InstallationProxy.
 
 > [!IMPORTANT]
-> Establish the Deploy Link bridge first. Xcode builds and signs the app; Deploy
-> Link then installs Xcode's `.app` output through that bridge. This project does
-> not make the iPhone appear as a native remote Xcode Run Destination.
+> RoamPair does **not** register the iPhone as a native Xcode Run Destination.
+> Use Xcode or `xcodebuild` to produce a signed device build, then install that
+> build with `roampair install`.
 
-```text
-Xcode build + signing
-        |
-        v
-signed .app -> Deploy Link CLI -> owner-only Unix socket
-                                      |
-                                      v
-                            persistent bridge on macOS
-                                      |
-                                      v
-                              Tailscale -> iPhone
+> [!WARNING]
+> This is an experimental, single-user developer tool built on Apple-controlled
+> RemotePairing behavior. It is not a general-purpose VPN, a production remote
+> device farm, or a supported Apple deployment mechanism.
+
+## What works
+
+- A Mac and iPhone can exchange IPv6 packets through a self-hosted WSS relay.
+- A RemotePairing session warmed while the iPhone is on Wi-Fi can remain useful
+  after the iPhone switches to another Wi-Fi network or cellular data.
+- Signed `.app` bundles can be uploaded, installed, and verified without
+  TestFlight once the warm session is active.
+- Upload metadata, app name, version, build number, bytes, percentage, stage,
+  and effective throughput are available from the CLI and iOS app.
+- The iOS app shows the live Mac bridge stage and only asks for Wi-Fi when the
+  Mac reports that a cold RemotePairing listener must be warmed.
+- The Mac CLI renders a connection QR code. The iOS app scans it, stores the
+  relay configuration, and starts the VPN without manual credential entry.
+- A state-aware Next step section tells the user the single action required to
+  connect, warm, authenticate, install, recover, or open the installed app.
+
+## Known limits
+
+- Initial USB trust, Developer Mode, and a RemotePairing record are required.
+- A cold RemotePairing start on cellular data is not supported. Join any Wi-Fi
+  network to warm or reacquire the listener first.
+- The currently advertised RemotePairing port can change after iOS restarts or
+  recreates the service. The profile must use the port shown by the iOS app.
+- iOS may terminate the Packet Tunnel or RemotePairing listener at any time.
+- Reinstalling RoamPair itself interrupts its own tunnel and can make the client
+  command fail even when the new app reaches the phone.
+- The relay accepts one Mac peer and one iOS peer per device ID. It has no user
+  database, peer keys, ACLs, NAT traversal, or multi-tenant isolation.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    APP[Signed .app] --> CLI[roampair CLI]
+    CLI --> DAEMON[macOS install daemon]
+    DAEMON --> RSD[RemotePairing + RSD]
+    RSD --> UTUN[macOS utun]
+    UTUN <-->|IPv6 packet batches over WSS| RELAY[Self-hosted relay]
+    RELAY <--> TUNNEL[iOS Packet Tunnel]
+    TUNNEL --> IOS[iPhone RemotePairing listener]
 ```
 
-### Current network boundary
+| Component | Location | Responsibility |
+| --- | --- | --- |
+| Relay server | [`server/`](server/) | Authenticate a shared token, pair peers by device ID, and forward opaque binary frames. |
+| iOS app and tunnel | [`apple/ios/`](apple/ios/) | Discover the local RemotePairing service, own `fd42:6462:7269::2/64`, and exchange packets with the relay. |
+| macOS bridge | [`apple/macos/`](apple/macos/) | Own `fd42:6462:7269::1/64` on a `utun` interface and exchange packets with the relay. |
+| Shared transport | [`apple/shared/`](apple/shared/) | Define framing, batching, diagnostics, relay transport, and install-status messages. |
+| Installer CLI and daemon | [`cmd/roampair/`](cmd/roampair/), [`internal/linkcore/`](internal/linkcore/) | Maintain RemotePairing/RSD, serialize installs, and verify installed bundles. |
 
-- The Mac and iPhone may be on different physical networks.
-- Both devices must be online in the same Tailscale tailnet.
-- The bridge must first become `active` while iOS exposes RemotePairing. Any
-  Wi-Fi connection can open that listener; it does not have to be the Mac's
-  LAN.
-- After the bridge is active, the same session can survive a Wi-Fi-to-5G roam
-  and serve repeated installs.
-- A cold start on pure 5G is not supported. If the outer session is lost, join
-  any Wi-Fi so the daemon can reacquire the listener.
+The relay never sees Apple pairing keys and never terminates Apple protocols.
+The iOS and macOS peers preserve IP packet boundaries inside bounded WebSocket
+frames. See [`docs/architecture.md`](docs/architecture.md) for the transport,
+session, and trust boundaries.
 
-### Requirements
+## Requirements
 
-- Apple-silicon Mac with Xcode Command Line Tools;
-- iPhone with Developer Mode enabled;
-- Tailscale signed into the same tailnet on the Mac and iPhone;
-- an Apple RemotePairing record trusted by the iPhone;
-- an Xcode project configured with valid iOS development signing.
+- An Apple-silicon Mac running macOS 14 or later.
+- Xcode with iOS 17 or later support and
+  [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+- An iPhone running iOS 17 or later, unlocked with Developer Mode enabled.
+- A one-time trusted USB connection between that Mac and iPhone.
+- An Apple development team that can sign a Packet Tunnel Provider extension.
+- `pymobiledevice3` or `uv` for the one-time RemotePairing bootstrap.
+- A public HTTPS/WSS endpoint capable of running the relay container.
 
-### 1. Bootstrap the pairing identity
-
-If you already have an owner-only `pymobiledevice3` RemotePairing record, reuse
-it. Otherwise, connect the trusted iPhone over USB once and follow the
-[`pymobiledevice3` iOS 17+ tunnel guide](https://github.com/doronz88/pymobiledevice3/blob/master/docs/guides/ios17-tunnels.md) to install that tool, then create the record:
+Install the local bootstrap tools with Homebrew if needed:
 
 ```sh
-python3 -m pymobiledevice3 lockdown remotepairing --pair
+brew install xcodegen uv
 ```
 
-The record is normally written under `~/.pymobiledevice3/`. It contains private
-key material and must remain readable only by its owner. Deploy Link reads it in
-place and never copies it into the repository or profile.
+## Quick start
 
-### 2. Install the bridge
+### 1. Configure the Mac CLI
+
+Build the Mac bridge and give it the public relay endpoint:
 
 ```sh
-git clone https://github.com/zjz-connect/xcode-deploy-link-deploy-beyond-local-network.git
-cd xcode-deploy-link-deploy-beyond-local-network
+swift build --package-path apple -c release --product roampair-mac
+apple/.build/release/roampair-mac setup \
+  wss://roampair.example.com/v1/relay primary-iphone
+```
+
+The CLI generates a 256-bit token and stores the complete Mac configuration at
+`~/Library/Application Support/RoamPair/config.json` with owner-only
+permissions. The CLI owns this file; do not create or edit it manually and do
+not create a Mac environment file. Running `setup` again updates the relay URL
+or device ID while preserving the existing token. Retrieve that token with:
+
+```sh
+apple/.build/release/roampair-mac token
+```
+
+Rotate it only intentionally. After rotation, update the relay and scan the new
+QR code on the iPhone before expecting either peer to reconnect:
+
+```sh
+apple/.build/release/roampair-mac rotate-token
+```
+
+### 2. Deploy the relay
+
+Build and run the relay locally or deploy [`server/Dockerfile`](server/Dockerfile)
+to a container host:
+
+```sh
+docker build -t roampair-relay ./server
+docker run --rm -p 8080:8080 \
+  -e ROAMPAIR_TOKEN='paste-the-generated-token' \
+  roampair-relay
+```
+
+Verify it before continuing:
+
+```sh
+curl https://roampair.example.com/healthz
+# {"ok":true}
+```
+
+The public endpoint must support WebSocket upgrades at `/v1/relay`. Zeabur
+deployment instructions are available in
+[`docs/deploy-zeabur.md`](docs/deploy-zeabur.md).
+
+> [!NOTE]
+> Pre-RoamPair DeviceBridge images used `DEVICEBRIDGE_TOKEN`. The current relay
+> reads only `ROAMPAIR_TOKEN`. Redeploy the current `server/` image when
+> migrating; keeping an old image and adding the new variable is not enough.
+
+### 3. Build and install the iOS app
+
+Find the connected iPhone's CoreDevice identifier, then build and install:
+
+```sh
+xcrun devicectl list devices
+ROAMPAIR_BUNDLE_ID=com.example.yourname.roampair \
+ROAMPAIR_DEVELOPMENT_TEAM=YOUR_TEAM_ID \
+./scripts/install-ios.sh <COREDEVICE_IDENTIFIER>
+```
+
+Alternatively, run `make generate-ios`, open `apple/ios/RoamPair.xcodeproj`, set
+your development team and unique bundle ID, and run the `RoamPair` scheme.
+
+Open RoamPair on the iPhone. It does not need a relay URL or token embedded in
+the build.
+
+### 4. Start the macOS packet bridge and scan
+
+```sh
+./scripts/run-bridge.sh
+```
+
+The CLI displays a QR code containing the relay URL, long-lived token, device
+ID, and configuration version. In RoamPair on the iPhone, tap **Scan Mac QR
+code**, scan the terminal, and approve the VPN configuration when iOS asks. The
+app stores the values in `UserDefaults` and connects automatically. The CLI
+prints the relay and device ID below the QR code but never prints the token in
+plain text.
+
+`run-bridge.sh` asks for administrator access, stops earlier `roampair-mac`
+instances, and then creates one fresh `utun`. Do not run additional bridge
+processes in parallel: an older interface can retain the route to the iPhone
+even while a newer process owns the active relay peer.
+
+Keep the phone on Wi-Fi until the app shows a RemotePairing host and port and
+the bridge becomes active. Later launches reuse the saved configuration, but
+the CLI continues to show a QR code for recovery or connecting another install.
+
+In another terminal, verify the overlay path:
+
+The script uses `sudo` because creating and configuring the `utun` interface
+requires root privileges.
+
+```sh
+ping6 -c 4 fd42:6462:7269::2
+```
+
+### 5. Create the RemotePairing record
+
+Keep the trusted iPhone connected over USB and unlocked for this one-time step:
+
+```sh
+./scripts/bootstrap-pairing.sh
+```
+
+The pairing record is normally stored under `~/.pymobiledevice3/`. It contains
+private key material. RoamPair reads it in place and requires owner-only file
+permissions.
+
+### 6. Install and configure the installer CLI
+
+```sh
 ./scripts/install.sh
-```
 
-The deterministic installer downloads the pinned Go toolchain and pinned Link
-Core source, applies the repository patch, and installs the binary under:
+roampair="$HOME/Library/Application Support/RoamPair/bin/roampair"
+profile="$HOME/Library/Application Support/RoamPair/iphone.json"
 
-```text
-~/Library/Application Support/Deploy Link/bin/deploy-link
-```
-
-It does not install Go globally.
-
-### 3. Configure and start the bridge
-
-Keep the iPhone on any Wi-Fi for this first acquisition. Replace the values
-below with the RemotePairing identifier, the iPhone's Tailscale IP, and the
-absolute path to its pairing record:
-
-```sh
-deploy_link="$HOME/Library/Application Support/Deploy Link/bin/deploy-link"
-profile="$HOME/Library/Application Support/Deploy Link/iphone.json"
-
-"$deploy_link" configure \
+"$roampair" configure \
   --profile "$profile" \
   --device-label "development iphone" \
-  --remote-identifier "REMOTE-PAIRING-IDENTIFIER" \
-  --target-tailnet-ip "TAILSCALE-IP" \
-  --pair-record "$HOME/.pymobiledevice3/remote_REMOTE-PAIRING-IDENTIFIER.plist"
+  --remote-identifier "REMOTE_PAIRING_IDENTIFIER" \
+  --target-bridge-ip "fd42:6462:7269::2" \
+  --pair-record "$HOME/.pymobiledevice3/remote_REMOTE_PAIRING_IDENTIFIER.plist" \
+  --remote-pairing-port REMOTE_PAIRING_PORT_FROM_IOS_APP
 
-"$deploy_link" doctor --profile "$profile"
-"$deploy_link" launch-agent install --profile "$profile"
-"$deploy_link" status --profile "$profile"
+"$roampair" doctor --profile "$profile"
+"$roampair" launch-agent install --profile "$profile"
+"$roampair" watch --profile "$profile"
 ```
 
-Do not switch the iPhone to 5G until `status` reports `active`. The default
-RemotePairing port is `49152`; pass `--remote-pairing-port` to `configure` only
-when the discovered listener uses a different port.
+Wait until the state is `active`. The iPhone can then leave Wi-Fi while the
+authenticated session remains alive.
 
-### 4. Build and sign with Xcode
-
-Build a device app with your normal Apple development team and provisioning
-profile. For example:
+### 7. Build and install your app
 
 ```sh
 xcodebuild \
@@ -115,205 +252,92 @@ xcodebuild \
   -scheme YourApp \
   -configuration Debug \
   -destination 'generic/platform=iOS' \
-  -derivedDataPath "$PWD/.build/DeployLinkDerivedData" \
+  -derivedDataPath "$PWD/.build/RoamPairDerivedData" \
   build
-```
 
-For a workspace, replace `-project YourApp.xcodeproj` with
-`-workspace YourApp.xcworkspace`. A successful device build produces a signed
-`.app`, usually under
-`.build/DeployLinkDerivedData/Build/Products/Debug-iphoneos/`.
-
-### 5. Install Xcode's output through the bridge
-
-Once the bridge is active, the iPhone may roam to 5G. Install the signed result:
-
-```sh
-"$deploy_link" install \
+"$roampair" install \
   --profile "$profile" \
-  "$PWD/.build/DeployLinkDerivedData/Build/Products/Debug-iphoneos/YourApp.app"
+  "$PWD/.build/RoamPairDerivedData/Build/Products/Debug-iphoneos/YourApp.app"
 ```
 
-The short-lived CLI submits the request to the persistent daemon. Success is
-reported only after streaming zip conduit completes and InstallationProxy reads
-the installed bundle back from the iPhone. Later builds reuse the same warm
-generation.
+The command emits newline-delimited JSON. A successful result is returned only
+after transfer completion and InstallationProxy readback of the bundle ID.
 
-Useful commands:
+## Operations
 
 ```sh
-"$deploy_link" status --profile "$profile"
-"$deploy_link" watch --profile "$profile"
-"$deploy_link" stop --profile "$profile"
-"$deploy_link" launch-agent remove --profile "$profile"
+# Mac bridge configuration
+apple/.build/release/roampair-mac token
+apple/.build/release/roampair-mac setup \
+  wss://roampair.example.com/v1/relay primary-iphone
+apple/.build/release/roampair-mac rotate-token
+
+# Installer daemon
+"$roampair" status --profile "$profile"
+"$roampair" watch --profile "$profile"
+"$roampair" stop --profile "$profile"
+"$roampair" launch-agent remove --profile "$profile"
 ```
 
-### Development
+When the session cannot be reacquired, check these boundaries in order:
+
+1. `GET /healthz` returns HTTP 200 from the exact public relay domain.
+2. Both peers use the same token and device ID.
+3. The Mac runs exactly one `roampair-mac` process and the IPv6 route uses its
+   current `utun` interface.
+4. `ping6 fd42:6462:7269::2` succeeds from the Mac.
+5. The iOS app displays a RemotePairing listener and matching port.
+6. The pairing record identifier and profile identifier match.
+7. `roampair doctor` succeeds before attempting an install.
+
+For relay triage, HTTP 404 normally means the public domain points at the wrong
+service, HTTP 401 means the running relay rejected the token, and HTTP 426 from
+an authenticated non-WebSocket request confirms authentication succeeded but
+an Upgrade header was intentionally absent.
+
+## Development
 
 ```sh
-./scripts/test.sh
+make test-bridge       # Go relay tests and Swift transport tests
+make test-netstack     # Optional gVisor experiment tests
+make generate-ios      # Generate the Xcode project with XcodeGen
+make test              # Full pinned Link Core and repository verification
 ```
 
-The test entry point verifies the pinned downstream patch, affected Link Core
-packages, Deploy Link unit tests, race tests, and `go vet`. See
-[`docs/architecture.md`](docs/architecture.md) for ownership and failure
-boundaries.
+The unused gVisor forwarding prototype is retained under
+[`experiments/gvisor-netstack/`](experiments/gvisor-netstack/) for research. It
+is not linked into the normal iOS build.
 
-Deploy Link is released under the [MIT License](LICENSE). Link Core is derived
-from [`danielpaulus/go-ios`](https://github.com/danielpaulus/go-ios); see
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+## Security
 
----
+The relay uses TLS plus one shared bearer token. That is appropriate only for a
+private, self-hosted experiment. Use a long random token, keep pairing records
+owner-only, and do not expose a plaintext relay. See [`SECURITY.md`](SECURITY.md)
+for the threat model and private vulnerability reporting guidance.
 
-## 中文
+## Related projects and acknowledgements
 
-Deploy Link 用于在局域网之外安装由 Xcode 构建的 App。它通过 Tailscale
-持续保有一条经过认证的 Apple RemotePairing 隧道，使 Mac 上由 Xcode 构建并
-签名的 iOS App，可以在已配对的 iPhone 从 Wi-Fi 切换到 5G 后继续安装。
+RoamPair is a self-hosted evolution of
+[`xcode-deploy-link-deploy-beyond-local-network`](https://github.com/zjz-connect/xcode-deploy-link-deploy-beyond-local-network),
+which demonstrated the persistent RemotePairing/RSD installation path over a
+Tailscale network. RoamPair replaces that reachability dependency with its own
+minimal relay and Packet Tunnel transport.
 
-> [!IMPORTANT]
-> 必须先建立 Deploy Link bridge。Xcode 负责构建和签名，Deploy Link 再通过
-> bridge 安装 Xcode 生成的 `.app`。本项目不会让 iPhone 变成 Xcode 原生的远程
-> Run Destination。
+The project also builds on or learns from:
 
-```text
-Xcode 构建和签名
-        |
-        v
-已签名 .app -> Deploy Link CLI -> 仅限当前用户的 Unix socket
-                                      |
-                                      v
-                              macOS 常驻 bridge
-                                      |
-                                      v
-                               Tailscale -> iPhone
-```
+- [`danielpaulus/go-ios`](https://github.com/danielpaulus/go-ios) for Apple device,
+  RemotePairing, RSD, ZipConduit, and InstallationProxy support.
+- [`tailscale/tailscale`](https://github.com/tailscale/tailscale) for the model of
+  stable virtual addressing across changing physical networks. RoamPair does
+  not include Tailscale code or implement a tailnet.
+- [`google/gvisor`](https://github.com/google/gvisor) and
+  [`golang/mobile`](https://go.googlesource.com/mobile) for the optional
+  userspace-netstack experiment.
+- [`pymobiledevice3`](https://github.com/doronz88/pymobiledevice3) for creating
+  the additional RemotePairing record used during bootstrap.
 
-### 当前网络边界
+See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for license details.
 
-- Mac 和 iPhone 可以位于不同的物理网络。
-- 两台设备必须在线并加入同一个 Tailscale tailnet。
-- iOS 暴露 RemotePairing listener 时，bridge 必须先进入 `active`。任意 Wi-Fi
-  都可以打开该 listener，不要求与 Mac 位于同一个局域网。
-- bridge 激活后，同一条 session 可以跨越 Wi-Fi 到 5G 的切换，并用于多次安装。
-- 暂不支持纯 5G 冷启动。外层 session 丢失后，需要让 iPhone 加入任意 Wi-Fi，
-  daemon 才能重新获取 listener。
-
-### 前置条件
-
-- Apple 芯片 Mac，并安装 Xcode Command Line Tools；
-- iPhone 已开启 Developer Mode；
-- Mac 和 iPhone 已登录同一个 Tailscale tailnet；
-- iPhone 已信任的 Apple RemotePairing record；
-- 已正确配置 iOS 开发签名的 Xcode 项目。
-
-### 1. 首次建立配对身份
-
-如果已有仅限当前用户访问的 `pymobiledevice3` RemotePairing record，可以直接
-复用。否则先通过 USB 连接并信任 iPhone，按照
-[`pymobiledevice3` 的 iOS 17+ tunnel 指南](https://github.com/doronz88/pymobiledevice3/blob/master/docs/guides/ios17-tunnels.md)
-安装该工具，然后生成 record：
-
-```sh
-python3 -m pymobiledevice3 lockdown remotepairing --pair
-```
-
-record 通常位于 `~/.pymobiledevice3/`。其中包含私钥，只能由当前用户读取。
-Deploy Link 会在原路径读取它，不会将其复制到仓库或 profile。
-
-### 2. 安装 bridge
-
-```sh
-git clone https://github.com/zjz-connect/xcode-deploy-link-deploy-beyond-local-network.git
-cd xcode-deploy-link-deploy-beyond-local-network
-./scripts/install.sh
-```
-
-可复现安装脚本会下载固定版本的 Go 工具链和 Link Core 源码，应用仓库内的固定
-patch，并将二进制文件安装到：
-
-```text
-~/Library/Application Support/Deploy Link/bin/deploy-link
-```
-
-它不会在系统中全局安装 Go。
-
-### 3. 配置并启动 bridge
-
-首次连接时先让 iPhone 保持在任意 Wi-Fi。将下列值替换为 RemotePairing
-identifier、iPhone 的 Tailscale IP，以及 pairing record 的绝对路径：
-
-```sh
-deploy_link="$HOME/Library/Application Support/Deploy Link/bin/deploy-link"
-profile="$HOME/Library/Application Support/Deploy Link/iphone.json"
-
-"$deploy_link" configure \
-  --profile "$profile" \
-  --device-label "development iphone" \
-  --remote-identifier "REMOTE-PAIRING-IDENTIFIER" \
-  --target-tailnet-ip "TAILSCALE-IP" \
-  --pair-record "$HOME/.pymobiledevice3/remote_REMOTE-PAIRING-IDENTIFIER.plist"
-
-"$deploy_link" doctor --profile "$profile"
-"$deploy_link" launch-agent install --profile "$profile"
-"$deploy_link" status --profile "$profile"
-```
-
-必须等 `status` 显示 `active` 后，才能把 iPhone 切换到 5G。默认 RemotePairing
-端口是 `49152`；只有实际发现的 listener 使用其他端口时，才需要在 `configure`
-中传入 `--remote-pairing-port`。
-
-### 4. 使用 Xcode 构建并签名
-
-使用正常的 Apple 开发团队与 provisioning profile 构建设备 App。例如：
-
-```sh
-xcodebuild \
-  -project YourApp.xcodeproj \
-  -scheme YourApp \
-  -configuration Debug \
-  -destination 'generic/platform=iOS' \
-  -derivedDataPath "$PWD/.build/DeployLinkDerivedData" \
-  build
-```
-
-如果使用 workspace，将 `-project YourApp.xcodeproj` 替换为
-`-workspace YourApp.xcworkspace`。成功的设备构建会生成已签名 `.app`，通常位于
-`.build/DeployLinkDerivedData/Build/Products/Debug-iphoneos/`。
-
-### 5. 通过 bridge 安装 Xcode 输出
-
-bridge 激活后，iPhone 可以切换到 5G。安装已签名的构建结果：
-
-```sh
-"$deploy_link" install \
-  --profile "$profile" \
-  "$PWD/.build/DeployLinkDerivedData/Build/Products/Debug-iphoneos/YourApp.app"
-```
-
-短生命周期 CLI 会把请求交给常驻 daemon。只有 streaming zip conduit 完成，且
-InstallationProxy 从 iPhone 回读到该 bundle 后，命令才会报告成功。之后的构建
-会复用同一个 warm generation。
-
-常用命令：
-
-```sh
-"$deploy_link" status --profile "$profile"
-"$deploy_link" watch --profile "$profile"
-"$deploy_link" stop --profile "$profile"
-"$deploy_link" launch-agent remove --profile "$profile"
-```
-
-### 开发与验证
-
-```sh
-./scripts/test.sh
-```
-
-测试入口会验证固定的下游 patch、受影响的 Link Core package、Deploy Link 单元
-测试、race test 和 `go vet`。所有权与失败边界见
-[`docs/architecture.md`](docs/architecture.md)。
-
-Deploy Link 使用 [MIT License](LICENSE) 发布。Link Core 衍生自
-[`danielpaulus/go-ios`](https://github.com/danielpaulus/go-ios)，完整归属见
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+Issues and focused pull requests are welcome. Review
+[`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md), and the
+[MIT License](LICENSE) before participating.

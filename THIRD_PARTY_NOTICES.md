@@ -2,8 +2,15 @@
 
 Link Core contains software derived from
 [`danielpaulus/go-ios`](https://github.com/danielpaulus/go-ios), pinned by
-Deploy Link to an exact upstream commit and modified by the repository-owned
+RoamPair to an exact upstream commit and modified by the repository-owned
 downstream patch.
+
+The optional userspace TCP forwarding experiment under
+`experiments/gvisor-netstack/` uses
+[`gVisor`](https://github.com/google/gvisor) under the Apache License 2.0 and
+[`golang.org/x/mobile`](https://go.googlesource.com/mobile) under the Go BSD
+license. This experiment is not linked into the normal iOS build. RoamPair
+does not include Tailscale code.
 
 ## MIT License
 

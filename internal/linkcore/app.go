@@ -14,10 +14,18 @@ import (
 type AppBundle struct {
 	Path             string
 	BundleIdentifier string
+	DisplayName      string
+	PackageName      string
+	ShortVersion     string
+	BuildVersion     string
 }
 
 type appInfoPlist struct {
-	BundleIdentifier string `plist:"CFBundleIdentifier"`
+	BundleIdentifier  string `plist:"CFBundleIdentifier"`
+	BundleDisplayName string `plist:"CFBundleDisplayName"`
+	BundleName        string `plist:"CFBundleName"`
+	ShortVersion      string `plist:"CFBundleShortVersionString"`
+	BuildVersion      string `plist:"CFBundleVersion"`
 }
 
 func ValidateApp(ctx context.Context, path string) (AppBundle, error) {
@@ -41,5 +49,20 @@ func ValidateApp(ctx context.Context, path string) (AppBundle, error) {
 	if output, err := command.CombinedOutput(); err != nil {
 		return AppBundle{}, coded("app_invalid", fmt.Sprintf("code signature verification failed (%d bytes of diagnostic output)", len(output)), err)
 	}
-	return AppBundle{Path: absolute, BundleIdentifier: appInfo.BundleIdentifier}, nil
+	packageName := filepath.Base(absolute)
+	displayName := strings.TrimSpace(appInfo.BundleDisplayName)
+	if displayName == "" {
+		displayName = strings.TrimSpace(appInfo.BundleName)
+	}
+	if displayName == "" {
+		displayName = strings.TrimSuffix(packageName, filepath.Ext(packageName))
+	}
+	return AppBundle{
+		Path:             absolute,
+		BundleIdentifier: appInfo.BundleIdentifier,
+		DisplayName:      displayName,
+		PackageName:      packageName,
+		ShortVersion:     appInfo.ShortVersion,
+		BuildVersion:     appInfo.BuildVersion,
+	}, nil
 }

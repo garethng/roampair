@@ -2,3 +2,8 @@
 .build/
 coverage.out
 *.test
+DerivedData*/
+apple/ios/RoamPair.xcodeproj/
+apple/ios/Frameworks/
+server/roampair-relay
+experiments/gvisor-netstack/build/

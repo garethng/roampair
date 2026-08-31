@@ -2,17 +2,15 @@ package linkcore
 
 import (
 	"context"
-	"encoding/json"
 	"net"
 	"net/netip"
-	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
 )
 
-const ModuleVersion = "0.7.0"
+const ModuleVersion = "0.1.0"
 const PinnedLinkCoreCommit = "3ebc297691a9e364772aef027744ebc0c49421a5"
 
 type DoctorReport struct {
@@ -24,8 +22,8 @@ type DoctorReport struct {
 	PatchSHA256          string `json:"patch_sha256"`
 	ProfileValid         bool   `json:"profile_valid"`
 	PairRecordValid      bool   `json:"pair_record_valid"`
-	TailnetPeerPresent   bool   `json:"tailnet_peer_present"`
-	TailnetReachable     bool   `json:"tailnet_reachable"`
+	BridgeInterfaceReady bool   `json:"bridge_interface_ready"`
+	BridgeReachable      bool   `json:"bridge_reachable"`
 	RemoteListenerOpen   bool   `json:"remote_listener_open"`
 	RemoteListenerStatus string `json:"remote_listener_status"`
 }
@@ -36,70 +34,43 @@ type BuildMetadata struct {
 	PatchSHA256    string
 }
 
-type tailscaleStatus struct {
-	Peer map[string]struct {
-		TailscaleIPs []string `json:"TailscaleIPs"`
-		Online       bool     `json:"Online"`
-	} `json:"Peer"`
-}
-
-func findTailscale() (string, error) {
-	path, err := exec.LookPath("tailscale")
-	if err == nil {
-		return path, nil
+func validateBridge(ctx context.Context, target string) (bool, bool, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return false, false, coded("bridge_unreachable", "could not inspect network interfaces", err)
 	}
-	for _, candidate := range []string{
-		"/Applications/Tailscale.app/Contents/MacOS/tailscale",
-		"/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-	} {
-		if info, statErr := os.Stat(candidate); statErr == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
-			return candidate, nil
+	interfaceReady := false
+	for _, networkInterface := range interfaces {
+		if !strings.HasPrefix(networkInterface.Name, "utun") {
+			continue
 		}
-	}
-	return "", coded("tailnet_unreachable", "tailscale CLI is missing", err)
-}
-
-func validateTailnet(ctx context.Context, target string) (bool, bool, error) {
-	tailscale, err := findTailscale()
-	if err != nil {
-		return false, false, err
-	}
-	statusCommand := exec.CommandContext(ctx, tailscale, "status", "--json")
-	statusBytes, err := statusCommand.Output()
-	if err != nil {
-		return false, false, coded("tailnet_unreachable", "tailscale status failed", err)
-	}
-	var status tailscaleStatus
-	if err := json.Unmarshal(statusBytes, &status); err != nil {
-		return false, false, coded("tailnet_unreachable", "tailscale status was invalid", err)
-	}
-	present := false
-	online := false
-	for _, peer := range status.Peer {
-		for _, address := range peer.TailscaleIPs {
-			if address == target {
-				present = true
-				online = peer.Online
+		addresses, addressErr := networkInterface.Addrs()
+		if addressErr != nil {
+			continue
+		}
+		for _, address := range addresses {
+			prefix, parseErr := netip.ParsePrefix(address.String())
+			if parseErr == nil && deviceBridgeIPv6.Contains(prefix.Addr()) {
+				interfaceReady = true
 			}
 		}
 	}
-	if !present || !online {
-		return present, false, coded("tailnet_unreachable", "configured iPhone peer is absent or offline", nil)
+	if !interfaceReady {
+		return false, false, coded("bridge_unreachable", "RoamPair utun is not running", nil)
 	}
-	pingCommand := exec.CommandContext(ctx, tailscale, tailnetPingArguments(target)...)
-	if err := pingCommand.Run(); err != nil {
-		return true, false, coded("tailnet_unreachable", "tailscale ping failed", err)
+	if address, parseErr := netip.ParseAddr(target); parseErr == nil && address.IsLoopback() {
+		target = "fd42:6462:7269::2"
+	}
+	ping := exec.CommandContext(ctx, "/sbin/ping6", "-c", "1", target)
+	if err := ping.Run(); err != nil {
+		return true, false, coded("bridge_unreachable", "RoamPair iPhone peer did not answer IPv6 ping", err)
 	}
 	return true, true, nil
 }
 
-func tailnetPingArguments(target string) []string {
-	return []string{"ping", "--c", "1", "--timeout", "5s", "--until-direct=false", target}
-}
-
 func listenerOpen(ctx context.Context, config Config) bool {
 	dialer := net.Dialer{Timeout: config.ConnectTimeout()}
-	connection, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(config.TargetTailnetIP, itoa(config.RemotePairingPort)))
+	connection, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(config.TargetBridgeIP, itoa(config.RemotePairingPort)))
 	if err != nil {
 		return false
 	}
@@ -135,7 +106,7 @@ func Doctor(ctx context.Context, profilePath string, metadata BuildMetadata) (Do
 		PatchSHA256:    metadata.PatchSHA256,
 	}
 	if !report.MacOS || !report.Arm64 {
-		return report, coded("platform_unsupported", "Deploy Link requires macOS arm64", nil)
+		return report, coded("platform_unsupported", "RoamPair requires macOS arm64", nil)
 	}
 	if err := validateBuildMetadata(metadata); err != nil {
 		return report, err
@@ -150,9 +121,9 @@ func Doctor(ctx context.Context, profilePath string, metadata BuildMetadata) (Do
 		return report, err
 	}
 	report.PairRecordValid = true
-	present, reachable, err := validateTailnet(ctx, config.TargetTailnetIP)
-	report.TailnetPeerPresent = present
-	report.TailnetReachable = reachable
+	present, reachable, err := validateBridge(ctx, config.TargetBridgeIP)
+	report.BridgeInterfaceReady = present
+	report.BridgeReachable = reachable
 	if err != nil {
 		return report, err
 	}
@@ -165,7 +136,7 @@ func Doctor(ctx context.Context, profilePath string, metadata BuildMetadata) (Do
 	return report, nil
 }
 
-func IsTailnetAddress(value string) bool {
+func IsBridgeAddress(value string) bool {
 	address, err := netip.ParseAddr(strings.TrimSpace(value))
-	return err == nil && (tailscaleIPv4.Contains(address) || tailscaleIPv6.Contains(address))
+	return err == nil && deviceBridgeIPv6.Contains(address)
 }

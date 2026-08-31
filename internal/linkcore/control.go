@@ -19,19 +19,20 @@ type Request struct {
 }
 
 type Response struct {
-	OK            bool   `json:"ok"`
-	Final         bool   `json:"final"`
-	Event         string `json:"event,omitempty"`
-	State         string `json:"state,omitempty"`
-	Generation    uint64 `json:"generation,omitempty"`
-	SessionLosses uint64 `json:"session_loss_count,omitempty"`
-	InstallCount  uint64 `json:"install_count,omitempty"`
-	Percent       int    `json:"percent,omitempty"`
-	Status        string `json:"status,omitempty"`
-	ErrorCode     string `json:"error_code,omitempty"`
-	Error         string `json:"error,omitempty"`
-	LastErrorCode string `json:"last_error_code,omitempty"`
-	ObservedAt    string `json:"observed_at,omitempty"`
+	OK            bool           `json:"ok"`
+	Final         bool           `json:"final"`
+	Event         string         `json:"event,omitempty"`
+	State         string         `json:"state,omitempty"`
+	Generation    uint64         `json:"generation,omitempty"`
+	SessionLosses uint64         `json:"session_loss_count,omitempty"`
+	InstallCount  uint64         `json:"install_count,omitempty"`
+	Percent       int            `json:"percent,omitempty"`
+	Status        string         `json:"status,omitempty"`
+	ErrorCode     string         `json:"error_code,omitempty"`
+	Error         string         `json:"error,omitempty"`
+	LastErrorCode string         `json:"last_error_code,omitempty"`
+	ObservedAt    string         `json:"observed_at,omitempty"`
+	Install       *InstallStatus `json:"install,omitempty"`
 }
 
 type Snapshot struct {
@@ -40,6 +41,7 @@ type Snapshot struct {
 	SessionLosses uint64
 	InstallCount  uint64
 	LastErrorCode string
+	Install       *InstallStatus
 }
 
 func snapshotResponse(snapshot Snapshot) Response {
@@ -52,6 +54,7 @@ func snapshotResponse(snapshot Snapshot) Response {
 		SessionLosses: snapshot.SessionLosses,
 		InstallCount:  snapshot.InstallCount,
 		LastErrorCode: snapshot.LastErrorCode,
+		Install:       snapshot.Install,
 	}
 }
 
@@ -70,7 +73,7 @@ func prepareUnixListener(socketPath string) (net.Listener, error) {
 		connection, dialErr := net.DialTimeout("unix", socketPath, 500*time.Millisecond)
 		if dialErr == nil {
 			_ = connection.Close()
-			return nil, coded("deploy_link_already_running", "another Deploy Link process owns the control socket", nil)
+			return nil, coded("roampair_already_running", "another RoamPair process owns the control socket", nil)
 		}
 		if err := os.Remove(socketPath); err != nil {
 			return nil, coded("control_socket_failed", "could not remove a stale control socket", err)
@@ -110,7 +113,7 @@ func Call(ctx context.Context, profilePath string, request Request, onResponse f
 	dialer := net.Dialer{}
 	connection, err := dialer.DialContext(ctx, "unix", socketPath)
 	if err != nil {
-		return coded("deploy_link_not_running", "Deploy Link does not answer on the profile control socket", err)
+		return coded("roampair_not_running", "RoamPair does not answer on the profile control socket", err)
 	}
 	defer connection.Close()
 	if deadline, ok := ctx.Deadline(); ok {

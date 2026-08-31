@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/zjz-connect/xcode-deploy-link-deploy-beyond-local-network/internal/linkcore"
+	"github.com/zjz-connect/roampair/internal/linkcore"
 )
 
 var version = "dev"
@@ -35,7 +35,7 @@ func configure(arguments []string) error {
 	profile := flags.String("profile", "", "absolute profile path")
 	deviceLabel := flags.String("device-label", "", "display-only device label")
 	remoteIdentifier := flags.String("remote-identifier", "", "RemotePairing device identifier")
-	target := flags.String("target-tailnet-ip", "", "iPhone Tailnet IP")
+	target := flags.String("target-bridge-ip", "fd42:6462:7269::2", "iPhone RoamPair IPv6")
 	pairRecord := flags.String("pair-record", "", "absolute owner-only RemotePairing plist")
 	remotePort := flags.Int("remote-pairing-port", 49152, "RemotePairing TCP port")
 	localPort := flags.Int("local-forward-port", 61015, "local userspace forwarder port")
@@ -49,7 +49,7 @@ func configure(arguments []string) error {
 		{*profile, "--profile"},
 		{*deviceLabel, "--device-label"},
 		{*remoteIdentifier, "--remote-identifier"},
-		{*target, "--target-tailnet-ip"},
+		{*target, "--target-bridge-ip"},
 		{*pairRecord, "--pair-record"},
 	}
 	for _, item := range requiredFlags {
@@ -60,7 +60,7 @@ func configure(arguments []string) error {
 	config := linkcore.DefaultConfig()
 	config.DeviceLabel = *deviceLabel
 	config.RemoteIdentifier = *remoteIdentifier
-	config.TargetTailnetIP = *target
+	config.TargetBridgeIP = *target
 	config.PairRecordPath = *pairRecord
 	config.RemotePairingPort = *remotePort
 	config.LocalForwardPort = *localPort

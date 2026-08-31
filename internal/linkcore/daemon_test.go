@@ -39,6 +39,8 @@ func testDaemon(t *testing.T) *Daemon {
 	if err != nil {
 		t.Fatal(err)
 	}
+	daemon.publishInstall = func(InstallStatus) {}
+	daemon.publishStatus = func(BridgeStatus) {}
 	return daemon
 }
 
@@ -164,6 +166,68 @@ func TestDaemonRetainsSessionWhenInstallServiceFails(t *testing.T) {
 	}
 }
 
+func TestDaemonPublishesInstallMetadataAndStages(t *testing.T) {
+	daemon := testDaemon(t)
+	app := AppBundle{
+		Path:             "/tmp/Alarm.app",
+		BundleIdentifier: "com.example.alarm",
+		DisplayName:      "Alarm One",
+		PackageName:      "Alarm.app",
+		ShortVersion:     "2.4.0",
+		BuildVersion:     "301",
+	}
+	daemon.validateApp = func(context.Context, string) (AppBundle, error) { return app, nil }
+	daemon.session = &fakeSession{install: func(
+		_ context.Context,
+		_ AppBundle,
+		progress func(int, string),
+	) error {
+		progress(42, "Uploading 73.6/175.3 MiB (0.70 MiB/s)")
+		progress(60, "InstallingApplication")
+		progress(100, "Verifying installed app")
+		return nil
+	}}
+	daemon.state = StateActive
+	var published []InstallStatus
+	daemon.publishInstall = func(status InstallStatus) { published = append(published, status) }
+
+	if err := daemon.install(context.Background(), app.Path, func(int, string) {}); err != nil {
+		t.Fatal(err)
+	}
+	if len(published) != 5 {
+		t.Fatalf("published %d statuses, want 5", len(published))
+	}
+	stages := []string{"preparing", "uploading", "installing", "verifying", "completed"}
+	for index, stage := range stages {
+		if published[index].Stage != stage {
+			t.Fatalf("status %d stage = %q, want %q", index, published[index].Stage, stage)
+		}
+	}
+	got := daemon.Snapshot().Install
+	if got == nil || got.DisplayName != "Alarm One" || got.ShortVersion != "2.4.0" || got.BuildVersion != "301" || got.Percent != 100 {
+		t.Fatalf("install status = %#v", got)
+	}
+}
+
+func TestBridgeStatusFromSnapshot(t *testing.T) {
+	status := bridgeStatusFromSnapshot(Snapshot{
+		State:         StateWaiting,
+		LastErrorCode: "remote_pairing_cold",
+		Generation:    4,
+		SessionLosses: 2,
+		InstallCount:  7,
+	})
+	if status.State != StateWaiting || status.LastErrorCode != "remote_pairing_cold" {
+		t.Fatalf("status state = %#v", status)
+	}
+	if status.Generation != 4 || status.SessionLossCount != 2 || status.InstallCount != 7 {
+		t.Fatalf("status counters = %#v", status)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, status.ObservedAt); err != nil {
+		t.Fatalf("observed_at = %q: %v", status.ObservedAt, err)
+	}
+}
+
 func TestDaemonServeControlSocketLifecycle(t *testing.T) {
 	daemon := testDaemon(t)
 	session := &fakeSession{}
@@ -226,18 +290,18 @@ func TestDaemonServeControlSocketLifecycle(t *testing.T) {
 }
 
 func TestPrepareUnixListenerRejectsLiveOwner(t *testing.T) {
-	directory, err := os.MkdirTemp("/tmp", "deploy-link-listener-")
+	directory, err := os.MkdirTemp("/tmp", "roampair-listener-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(directory) })
-	socketPath := filepath.Join(directory, "deploy-link.sock")
+	socketPath := filepath.Join(directory, "roampair.sock")
 	listener, err := prepareUnixListener(socketPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	if _, err := prepareUnixListener(socketPath); errorCode(err) != "deploy_link_already_running" {
-		t.Fatalf("error = %v, want deploy_link_already_running", err)
+	if _, err := prepareUnixListener(socketPath); errorCode(err) != "roampair_already_running" {
+		t.Fatalf("error = %v, want roampair_already_running", err)
 	}
 }

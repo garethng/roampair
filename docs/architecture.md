@@ -1,89 +1,114 @@
-# Deploy Link Architecture
+# RoamPair Architecture
 
-Document revision: `0.7.0`
+## System boundaries
 
-Revised: `2026-08-28`
+RoamPair separates packet reachability from Apple device operations:
 
-## Decision
-
-Deploy Link is one unprivileged, launchd-managed Go daemon on macOS. It owns one
-verified RemotePairing control connection, one TLS-PSK data connection, one
-userspace RSD topology, and serialized app-install requests for one configured
-iPhone. Tailscale supplies stable unicast reachability but is not pairing,
-session, or installation authority.
-
-The CLI is a short-lived client. It communicates only through a profile-scoped,
-owner-only Unix socket. No control API is exposed over TCP.
-
-## Build and install ownership
-
-| Stage | Authority |
+| Process | Trust and ownership boundary |
 | --- | --- |
-| Source compilation | Xcode / `xcodebuild` |
-| Development signing | Xcode and Apple's signing assets |
-| Bridge reachability | Tailscale plus the configured iPhone Tailnet IP |
-| Pair verification | The configured owner-only RemotePairing record |
-| Warm session | The long-running Deploy Link daemon |
-| App transfer | Streaming zip conduit over the live RSD session |
-| Success readback | InstallationProxy bundle enumeration |
+| Relay server | Authenticates a shared token and forwards opaque binary frames between one Mac and one iOS peer per device ID. |
+| iOS Packet Tunnel | Owns the iPhone overlay address, discovers the local RemotePairing listener, and injects received IPv6 packets through `NEPacketTunnelFlow`. |
+| macOS bridge | Owns the Mac overlay address on a `utun` interface and exchanges packet batches with the relay. |
+| Installer daemon | Owns the pairing record, RemotePairing/TLS-PSK session, RSD connection, and serialized install operations. |
+| CLI | Validates input, talks to the owner-only daemon socket, and emits newline-delimited JSON. |
 
-Deploy Link consumes an existing signed `.app`. It does not become an Xcode Run
-Destination, select a signing team, modify a project, or weaken iOS signature
-validation.
+The relay never receives pairing records or app bundles as application-level
+objects. It sees only encrypted WebSocket traffic containing RoamPair frames.
+Xcode remains the only build and signing authority.
+
+## QR bootstrap
+
+`roampair-mac setup` generates the long-lived 256-bit relay token and persists
+the Mac configuration with owner-only permissions. The operator copies the
+token into the relay environment; no Mac environment file is required. At
+startup, the Mac bridge encodes the relay URL, token, device ID, and bootstrap
+schema version in a `roampair://join/` QR payload. The iOS app validates the
+payload, stores the configuration locally, and starts its Packet Tunnel
+Provider.
+
+The QR code is configuration transport, not Apple pairing. It never contains
+the RemotePairing record or Apple private keys. Anyone who can photograph it
+can join the relay until the shared token is rotated, so display it only in a
+trusted environment.
+
+## Network path
+
+The Mac uses `fd42:6462:7269::1/64`; the iPhone uses
+`fd42:6462:7269::2/64`. Both peers preserve IP packet boundaries in WebSocket
+messages. Packet batches are length-prefixed and bounded to 64 KiB. Compressible
+batches use LZFSE; incompressible batches remain uncompressed. A receiver ACK
+window applies backpressure directly to `utun` reads instead of accumulating an
+unbounded software queue.
+
+Each frame carries a wrapping transport sequence number. Both Apple peers
+report bytes, frames, send latency, reconnects, and sequence gaps. The relay
+logs forwards slower than two seconds and closes both peers after a failed
+forward rather than silently continuing after packet loss.
+
+The current iOS path uses Packet Tunnel kernel injection. The earlier gVisor
+TCP-forwarding prototype is isolated under `experiments/gvisor-netstack/` and
+is not linked into the shipping app.
 
 ## Session lifecycle
 
 ```text
-waiting_for_listener -> connecting -> active -> installing -> active
-                              |          |            |
-                              |          +------------+ service failure
-                              |                       v
-                              +-----------------> recovering
-                                                       |
-                                    later install -----+----> active
-
-outer packet pump terminates -> session_lost -> waiting_for_listener
+overlay down
+    -> relay peers connected
+    -> IPv6 reachable
+    -> waiting for iOS RemotePairing listener
+    -> TLS-PSK and RSD connecting
+    -> active
+    -> installing (serialized)
 ```
 
-An InstallationProxy, ZipConduit, or RSD request failure does not by itself
-destroy the outer warm tunnel. Only termination of the outer packet-dispatch
-loop releases the session. This prevents a recoverable service error from being
-misreported as successful connectivity while also avoiding self-inflicted cold
-reacquisition.
+An outer WSS reconnect can occur when iOS changes physical networks. The goal
+is to preserve stable overlay addresses and the authenticated Apple session.
+If iOS closes RemotePairing or invalidates the inner session, the phone must
+join Wi-Fi so the listener can be discovered and warmed again.
 
-## Network boundary
+An InstallationProxy, ZipConduit, or RSD request failure does not
+automatically discard an otherwise warm outer session. Only loss of the
+RemotePairing packet pump releases that generation.
 
-RemotePairing acquisition requires iOS to expose its listener. Any Wi-Fi
-connection can activate it, and Tailscale lets the Mac reach the explicit
-iPhone endpoint without Bonjour or a shared LAN. Once verified, both outer TCP
-connections remain open while Tailscale changes underlay from Wi-Fi to cellular.
+## Installation path
 
-This is warm-session continuity, not pure-cellular discovery. If the outer
-session terminates while the phone is cold on 5G, the daemon waits until Wi-Fi
-causes iOS to expose RemotePairing again.
+The daemon validates that the requested path is an existing, signed `.app`
+bundle. ZipConduit reports uploaded bytes, total bytes, percentage, and
+effective MiB/s. InstallationProxy then performs the install and reads the
+bundle list back. The CLI reports success only when the requested bundle ID is
+present in that readback.
 
-## Source and dependency boundary
+Install status is also published to the iOS Packet Tunnel over a small overlay
+UDP status channel. The app displays package name, version, build number,
+stage, progress, and throughput. This channel is informational and does not
+control installation.
 
-- Public source mirror:
-  `zjz-connect/xcode-deploy-link-deploy-beyond-local-network`;
-- Git fetch authority: `/srv/contabo/git/deploy-link.git`;
-- Go toolchain: `1.26.5` for macOS arm64;
-- Link Core upstream: `danielpaulus/go-ios` commit
-  `3ebc297691a9e364772aef027744ebc0c49421a5`;
-- maintained downstream change: `patches/link-core-tailnet.patch`.
+The daemon also publishes a two-second bridge heartbeat over overlay UDP. It
+contains the RemotePairing state, error code, generation, session-loss count,
+and install count. The iOS app combines this heartbeat with the current network
+path to show an actionable Wi-Fi warmup prompt only when the Mac reports
+`waiting_for_listener` with `remote_pairing_cold`.
 
-The installer verifies the Go archive checksum, verifies the exact upstream
-commit, and fails if the patch no longer applies cleanly. Generated dependency
-source, caches, profiles, pairing records, logs, and binaries remain outside
-Git under `~/Library/Application Support/Deploy Link/`.
+## Security model
 
-## Security invariants
-
+- WSS protects relay traffic in transit.
+- A shared bearer token gates relay admission.
 - Pairing records and profiles must be owner-only regular files.
-- Pairing private key material is never copied into a profile, log, or response.
-- The RSD-reported identifier must match the configured RemotePairing identifier.
-- Install requests are serialized and accept only an existing, code-signed
-  `.app` directory.
-- Success requires post-install bundle readback.
-- No command changes Tailscale ACLs, enables Developer Mode, edits Apple's USB
-  pairing database, republishes Bonjour, or falls back to TestFlight.
+- Private pairing material stays on the Mac and is never copied to the relay.
+- The RSD identifier must match the configured RemotePairing identifier.
+- The daemon accepts commands only through a profile-scoped Unix socket.
+
+This model is intended for one developer and trusted infrastructure. It does
+not provide peer public keys, replay protection above TLS, per-device ACLs,
+multi-user isolation, direct UDP traversal, or relay federation.
+
+## Upstream boundary
+
+RemotePairing and RSD behavior is based on `danielpaulus/go-ios` commit
+`3ebc297691a9e364772aef027744ebc0c49421a5`. Repository-owned changes are kept
+in `patches/link-core-roampair.patch` and verified by `scripts/test.sh`.
+
+The original
+[`xcode-deploy-link-deploy-beyond-local-network`](https://github.com/zjz-connect/xcode-deploy-link-deploy-beyond-local-network)
+repository is the design and code baseline. RoamPair changes the reachability
+layer, branding, profile schema, diagnostics, and install-progress reporting.
